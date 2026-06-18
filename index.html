@@ -273,31 +273,17 @@ function saveBest(){
 
 function targetCount(){ return mode === 'A' ? 2 : 3; }
 
-// Difficulty knobs. Foods are scheduled to ARRIVE one at a time, spaced apart,
-// so it is always physically possible to get into position. This is what makes
-// the game fair instead of an impossible juggle of simultaneous demands.
+// Each food gets a fixed, snappy arc time (no global queue — that could drift
+// and make food float as if stuck). Catching only needs the right side now,
+// so foods can fly independently without strict spacing.
 function flightFrames(){
   const hard = mode === 'B';
   const t = Math.min(score, 400) / 400;
-  return (hard ? 150 : 175) - t * (hard ? 42 : 52);   // arc duration, snappier as you progress
-}
-function gapFrames(){
-  const hard = mode === 'B';
-  const t = Math.min(score, 400) / 400;
-  return (hard ? 54 : 66) - t * (hard ? 12 : 16);      // spacing between arrivals (stays > catch window)
-}
-// virtual clock + the time of the most recently scheduled arrival
-let gameClock = 0, nextArrival = 0;
-function scheduleArrival(){
-  let arrival = gameClock + flightFrames();
-  const minArrival = nextArrival + gapFrames();
-  if(arrival < minArrival) arrival = minArrival;
-  nextArrival = arrival;
-  return Math.max(40, arrival - gameClock);            // duration in frames
+  return (hard ? 118 : 132) - t * (hard ? 30 : 40);   // ~1.5-2.2s, faster as you progress
 }
 
 // Build a fresh parabolic toss for a food: from (sx,sy) up to an apex and back
-// down to the catch point of (side, height). Speed is derived from the schedule.
+// down to the catch point of (side, height).
 function tossFood(f, sx, sy, side, height){
   f.side = side; f.height = height;
   f.startX = sx; f.startY = sy;
@@ -306,16 +292,17 @@ function tossFood(f, sx, sy, side, height){
   f.cpx = (f.startX + f.endX) / 2;           // control point = normal apex
   f.cpy = f.apexY;
   f.t = 0;
-  f.speed = 1 / scheduleArrival();
+  f.speed = 1 / flightFrames();              // fixed pace — never slows to a crawl
   f.missState = 'none';   // 'none' | 'fall' | 'mouse'
   f.frozen = false;
   f.lure = false;
   f.dead = false;
 }
 
-function newFood(kind, side, height){
+function newFood(kind, side, height, startT){
   const f = { kind, spin:0, fvy:0, missState:'none', missTimer:0, fx:0, fy:0 };
   tossFromChef(f, side, height);   // appears at the chef's pan, then arcs
+  if(startT) f.t = startT;         // stagger initial foods so they don't arrive together
   return f;
 }
 
@@ -332,7 +319,7 @@ function spawnInitialFoods(){
     const kind = FOOD_KINDS[i % FOOD_KINDS.length];
     const side = SIDES[i % 2];
     const height = HEIGHTS[(i>>1) % 2];
-    foods.push(newFood(kind, side, height));
+    foods.push(newFood(kind, side, height, (i / n) * 0.7));  // staggered phases
   }
 }
 
@@ -341,7 +328,6 @@ function startGame(){
   state = STATE.PLAY;
   score = 0; misses = 0;
   chefSide = 'LEFT'; panPos = 'LOW'; panDispY = PAN_LOW_Y; chefX = ZONE.LEFT;
-  gameClock = 0; nextArrival = 0;
   cat.state = 'idle'; cat.cooldown = 150; cat.hold = 0; cat.food = null; cat.reach = 0;
   cat.lureFood = null;
   cat.tipX = CAT_ANCHOR.x; cat.tipY = CAT_ANCHOR.y;
@@ -374,7 +360,6 @@ function update(dt){
     return;
   }
 
-  gameClock += dt;
   updateCat(dt);
 
   // Auto-aim the pan: line it up with the food on the chef's side that is
