@@ -97,13 +97,12 @@
     margin-top:14px;display:grid;
     grid-template-columns:1fr 1fr;gap:12px;align-items:center;
   }
-  /* D-pad as a real cross: up/left/right/down */
+  /* Two big movement buttons: left / right */
   .dpad{
     display:grid;
-    grid-template-columns:repeat(3,1fr);
-    grid-template-rows:repeat(3,1fr);
-    gap:8px;
-    width:100%;max-width:188px;aspect-ratio:1/1;
+    grid-template-columns:1fr 1fr;
+    gap:10px;
+    width:100%;
     justify-self:center;
   }
   .btn{
@@ -118,16 +117,8 @@
   }
   .btn:active{transform:translateY(3px);box-shadow:0 0 0 #8e887b,0 2px 5px rgba(0,0,0,.3)}
   .btn .arrow{font-size:22px;line-height:1}
-  .dpad .btn{padding:0;border-radius:12px;flex-direction:column;gap:2px;font-size:10px;letter-spacing:.04em}
-  .dpad .btn .arrow{font-size:20px}
-  .pad-up{grid-area:1/2/2/3}
-  .pad-left{grid-area:2/1/3/2}
-  .pad-right{grid-area:2/3/3/4}
-  .pad-down{grid-area:3/2/4/3}
-  .pad-center{
-    grid-area:2/2/3/3;display:flex;align-items:center;justify-content:center;
-    color:#8a8474;font-weight:800;font-size:11px;letter-spacing:.08em;
-  }
+  .dpad .btn{flex-direction:column;gap:3px;padding:18px 8px;font-size:11px;letter-spacing:.04em}
+  .dpad .btn .arrow{font-size:24px}
   .right-col{display:flex;flex-direction:column;gap:10px}
   .minibtns{display:flex;gap:10px}
   .btn.small{flex:1;padding:12px 6px;font-size:13px;border-radius:12px}
@@ -161,11 +152,8 @@
 
     <div class="controls">
       <div class="dpad">
-        <button class="btn pad-up" id="btnHigh" aria-label="Padella in alto"><span class="arrow">▲</span>ALTO</button>
-        <button class="btn pad-left" id="btnLeft" aria-label="Cuoco a sinistra"><span class="arrow">◀</span>SX</button>
-        <div class="pad-center">CUOCO</div>
-        <button class="btn pad-right" id="btnRight" aria-label="Cuoco a destra"><span class="arrow">▶</span>DX</button>
-        <button class="btn pad-down" id="btnLow" aria-label="Padella in basso"><span class="arrow">▼</span>BASSO</button>
+        <button class="btn pad-left" id="btnLeft" aria-label="Cuoco a sinistra"><span class="arrow">◀</span>SINISTRA</button>
+        <button class="btn pad-right" id="btnRight" aria-label="Cuoco a destra"><span class="arrow">▶</span>DESTRA</button>
       </div>
       <div class="right-col">
         <button class="btn go" id="btnStart">START / PAUSA</button>
@@ -176,7 +164,7 @@
         <button class="btn small" id="btnSound">🔊 SUONO</button>
       </div>
     </div>
-    <p class="hint">Sposta il cuoco <b>◀/▶</b> e la padella <b>▲/▼</b> per ribaltare il cibo al volo.<br>Tastiera: frecce o <b>W A S D</b> · pausa <b>Spazio</b> · su mobile tocca il quadrante dello schermo.</p>
+    <p class="hint">Sposta il cuoco <b>◀/▶</b> sotto il cibo: la padella lo ribalta da sola.<br>Tastiera: <b>←/→</b> o <b>A/D</b> · pausa <b>Spazio</b> · su mobile tocca la metà sinistra o destra dello schermo.</p>
   </div>
 
 <script>
@@ -241,8 +229,9 @@ let score = 0, misses = 0, best = loadBest();
 const MAX_SCORE = 999;
 
 // Chef
-let chefSide = 'LEFT';           // logical position (LEFT | RIGHT)
-let panPos   = 'LOW';            // pan height (HIGH | LOW)
+let chefSide = 'LEFT';           // logical position (LEFT | RIGHT) — the only control
+let panPos   = 'LOW';            // pan height, now chosen automatically to meet the food
+let panDispY = PAN_LOW_Y;        // smoothed pan height for drawing
 let chefX    = ZONE.LEFT;        // animated display position
 let chefFlip = 0;                // flip-pose animation timer
 
@@ -351,7 +340,7 @@ function startGame(){
   ensureAudio();
   state = STATE.PLAY;
   score = 0; misses = 0;
-  chefSide = 'LEFT'; panPos = 'LOW'; chefX = ZONE.LEFT;
+  chefSide = 'LEFT'; panPos = 'LOW'; panDispY = PAN_LOW_Y; chefX = ZONE.LEFT;
   gameClock = 0; nextArrival = 0;
   cat.state = 'idle'; cat.cooldown = 150; cat.hold = 0; cat.food = null; cat.reach = 0;
   cat.lureFood = null;
@@ -388,6 +377,17 @@ function update(dt){
   gameClock += dt;
   updateCat(dt);
 
+  // Auto-aim the pan: line it up with the food on the chef's side that is
+  // closest to arriving, so the player only has to worry about left/right.
+  let aim = null, aimT = -1;
+  for(const f of foods){
+    if(f.dead || f.frozen || f.lure || f.missState !== 'none') continue;
+    if(f.side !== chefSide) continue;
+    if(f.t > aimT){ aimT = f.t; aim = f; }
+  }
+  if(aim){ panPos = aim.height; }
+  panDispY += (heightY(panPos) - panDispY) * Math.min(1, 0.35 * dt);
+
   for(const f of foods){
     if(f.dead || f.frozen) continue;          // cat-held food is handled separately
     if(f.lure) continue;                       // a fish being drawn toward the cat
@@ -396,15 +396,17 @@ function update(dt){
     f.spin += 0.12 * dt;
     f.t += f.speed * dt;
 
-    // catchable across a window, not just a single frame
-    if(f.t >= CATCH_OPEN && chefSide === f.side && panPos === f.height){
+    // Catch depends only on being on the correct side at the right moment.
+    // (The pan handles its own height — just like moving the cook left/right
+    // in the original.)
+    if(f.t >= CATCH_OPEN && chefSide === f.side){
       addScore();
       chefFlip = 12;
+      panPos = f.height;                       // snap the pan to where it caught
       sndCatch(); sndFlip();
-      // flip it back up; sometimes change side/height to keep you moving,
-      // but often keep it so the action stays readable
+      // flip it back up; sometimes change side to keep you moving
       const ns = Math.random() < 0.42 ? (f.side === 'LEFT' ? 'RIGHT' : 'LEFT') : f.side;
-      const nh = Math.random() < 0.42 ? (f.height === 'HIGH' ? 'LOW' : 'HIGH') : f.height;
+      const nh = Math.random() < 0.5 ? 'HIGH' : 'LOW';   // varied heights, purely visual now
       tossFood(f, f.endX, f.endY, ns, nh);
     } else if(f.t > CATCH_CLOSE){
       beginMiss(f);
@@ -757,8 +759,7 @@ function drawMouseAt(x, y, dir, carrying, kind){
 // ---- Chef ----
 function drawChef(){
   const cx = chefX;
-  const raised = panPos === 'HIGH';
-  const panY = raised ? PAN_HIGH_Y : PAN_LOW_Y;
+  const panY = panDispY;                       // smoothed automatic pan height
   const bodyTop = FLOOR_Y - 96;
   const face = chefSide === 'LEFT' ? -1 : 1;   // which way he leans / reaches
   ctx.fillStyle=INK; ctx.strokeStyle=INK; ctx.lineWidth=4;
@@ -948,7 +949,6 @@ requestAnimationFrame(loop);
 // Controls
 // ---------------------------------------------------------------------------
 function setSide(s){ chefSide = s; if(state===STATE.PLAY) beep(s==='LEFT'?440:520,0.02,'square',0.05); }
-function setPan(p){ panPos = p; if(state===STATE.PLAY) beep(p==='HIGH'?700:500,0.02,'square',0.05); }
 
 function toggleStart(){
   ensureAudio();
@@ -965,8 +965,6 @@ function setMode(m){
   if(state===STATE.PLAY || state===STATE.PAUSE){ state=STATE.TITLE; }
 }
 
-document.getElementById('btnHigh').addEventListener('click', ()=>setPan('HIGH'));
-document.getElementById('btnLow').addEventListener('click', ()=>setPan('LOW'));
 document.getElementById('btnLeft').addEventListener('click', ()=>setSide('LEFT'));
 document.getElementById('btnRight').addEventListener('click', ()=>setSide('RIGHT'));
 document.getElementById('btnStart').addEventListener('click', toggleStart);
@@ -975,13 +973,11 @@ document.getElementById('btnB').addEventListener('click', ()=>setMode('B'));
 const sndBtn = document.getElementById('btnSound');
 sndBtn.addEventListener('click', ()=>{ soundOn=!soundOn; sndBtn.textContent = soundOn?'🔊 SUONO':'🔇 SUONO'; ensureAudio(); });
 
-// keyboard
+// keyboard — only left/right matter now
 window.addEventListener('keydown', (e)=>{
   if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
   if(e.repeat) return;
   switch(e.key){
-    case 'ArrowUp': case 'w': case 'W': setPan('HIGH'); break;
-    case 'ArrowDown': case 's': case 'S': setPan('LOW'); break;
     case 'ArrowLeft': case 'a': case 'A': setSide('LEFT'); break;
     case 'ArrowRight': case 'd': case 'D': setSide('RIGHT'); break;
     case ' ': case 'Enter': toggleStart(); break;
@@ -990,18 +986,16 @@ window.addEventListener('keydown', (e)=>{
   }
 }, {passive:false});
 
-// touch: tap a quadrant → sets BOTH station (left/right) and pan (top/bottom)
-function screenTouch(clientX, clientY){
+// touch: tap the left or right half of the screen to send the cook there
+function screenTouch(clientX){
   const r = cv.getBoundingClientRect();
   const rx = (clientX - r.left)/r.width;
-  const ry = (clientY - r.top)/r.height;
   setSide(rx < 0.5 ? 'LEFT' : 'RIGHT');
-  setPan(ry < 0.5 ? 'HIGH' : 'LOW');
 }
 cv.addEventListener('pointerdown', (e)=>{
   ensureAudio();
   if(state===STATE.TITLE||state===STATE.OVER||state===STATE.PAUSE){ toggleStart(); return; }
-  screenTouch(e.clientX, e.clientY);
+  screenTouch(e.clientX);
 });
 
 // avoid iOS double-tap zoom / scroll on the controls
