@@ -390,6 +390,7 @@ function update(dt){
 
   for(const f of foods){
     if(f.dead || f.frozen) continue;          // cat-held food is handled separately
+    if(f.lure) continue;                       // a fish being drawn toward the cat
     if(f.missState !== 'none'){ updateMiss(f, dt); continue; }
 
     f.spin += 0.12 * dt;
@@ -402,10 +403,8 @@ function update(dt){
       sndCatch(); sndFlip();
       // flip it back up; sometimes change side/height to keep you moving,
       // but often keep it so the action stays readable
-      let ns = Math.random() < 0.42 ? (f.side === 'LEFT' ? 'RIGHT' : 'LEFT') : f.side;
-      let nh = Math.random() < 0.42 ? (f.height === 'HIGH' ? 'LOW' : 'HIGH') : f.height;
-      // if the cat is ready to pounce, tempt him by lobbing one up his way
-      if(cat.state === 'idle' && cat.cooldown <= 0 && Math.random() < 0.6){ ns = 'LEFT'; nh = 'HIGH'; }
+      const ns = Math.random() < 0.42 ? (f.side === 'LEFT' ? 'RIGHT' : 'LEFT') : f.side;
+      const nh = Math.random() < 0.42 ? (f.height === 'HIGH' ? 'LOW' : 'HIGH') : f.height;
       tossFood(f, f.endX, f.endY, ns, nh);
     } else if(f.t > CATCH_CLOSE){
       beginMiss(f);
@@ -427,64 +426,90 @@ function addScore(){
   }
 }
 
-// Cooldown / hold tuning for the cat.
+// Cooldown / hold / approach tuning for the cat.
 function catCooldown(){
   const hard = mode === 'B';
   const t = Math.min(score, 500) / 500;
-  return (hard ? 220 : 280) - t * (hard ? 70 : 100);   // ~3.7-4.7s, a bit quicker later
+  return (hard ? 340 : 400) - t * (hard ? 90 : 130);   // ~5-7s between thefts
 }
-function catHold(){
-  const t = Math.min(score, 500) / 500;
-  return 64 + Math.random()*36 + t*30;                  // ~1.1-1.7s
-}
+function catHold(){ return 70 + Math.random()*30; }    // ~1.2-1.7s chewing
+function catApproach(){ return 78; }                    // ~1.3s for the fish to fly to him
 
-// ---- Cat: watches the left, reaches out, and snatches a fish that flies near ----
+// The cat's mouth, where a lured fish ends up.
+function catMouth(){ return { x: CAT_ANCHOR.x + 14, y: CAT_ANCHOR.y + 30 }; }
+
+// ---- Cat: when ready he draws a fish toward himself; you watch it approach,
+//      then he snatches and eats it (the chef simply serves a fresh one). ----
 function updateCat(dt){
+  // 1) Chewing a stolen fish
   if(cat.state === 'holding'){
     cat.hold -= dt;
     cat.reach = 1;
-    const hx = CAT_ANCHOR.x + 8, hy = CAT_ANCHOR.y + 36;
-    cat.tipX += (hx - cat.tipX) * Math.min(1, 0.3*dt);
-    cat.tipY += (hy - cat.tipY) * Math.min(1, 0.3*dt);
+    const m = catMouth();
+    cat.tipX += (m.x - cat.tipX) * Math.min(1, 0.3*dt);
+    cat.tipY += (m.y - cat.tipY) * Math.min(1, 0.3*dt);
     if(cat.hold <= 0){
       const f = cat.food; cat.food = null;
       cat.state = 'idle'; cat.cooldown = catCooldown(); cat.reach = 0;
+      // the fish has been eaten — the chef serves another one back into play
       if(f && !f.dead){
-        f.frozen = false;
-        // he flings it back into play from his paw — a full, fair arc
+        f.frozen = false; f.lure = false;
         const side = SIDES[(Math.random()*2)|0];
         const height = HEIGHTS[(Math.random()*2)|0];
-        tossFood(f, cat.tipX, cat.tipY, side, height);
+        tossFromChef(f, side, height);
       }
     }
     return;
   }
 
-  // idle: count down, then watch for an approaching fish
-  if(cat.cooldown > 0) cat.cooldown -= dt;
-
-  let near = null, nd = Infinity, np = null;
-  for(const f of foods){
-    if(f.dead || f.frozen || f.missState !== 'none') continue;
-    if(f.t < 0.25 || f.t > 0.92) continue;          // mid-flight only (a visible approach)
+  // 2) A fish is being drawn toward the cat
+  if(cat.state === 'luring'){
+    const f = cat.lureFood;
+    if(!f || f.dead){ cat.state='idle'; cat.lureFood=null; cat.reach=0; cat.cooldown=120; return; }
+    f.t += f.speed * dt;
+    f.spin += 0.16 * dt;
     const p = arcPoint(f);
-    const d = Math.hypot(p.x - CAT_ANCHOR.x, p.y - CAT_ANCHOR.y);
-    if(d < nd){ nd = d; near = f; np = p; }
-  }
-
-  let targetReach = 0, tx = CAT_ANCHOR.x, ty = CAT_ANCHOR.y + 26;
-  if(near && nd < CAT_LOOK && cat.cooldown <= 0){
-    targetReach = Math.min(1, (CAT_LOOK - nd) / CAT_LOOK + 0.35);
-    tx = np.x; ty = np.y;                            // reach toward the fish
-    if(nd < CAT_REACH){
-      near.frozen = true; cat.food = near;
+    cat.reach += (1 - cat.reach) * Math.min(1, 0.25*dt);   // paw stretches out to meet it
+    cat.tipX += (p.x - cat.tipX) * Math.min(1, 0.34*dt);
+    cat.tipY += (p.y - cat.tipY) * Math.min(1, 0.34*dt);
+    if(f.t >= 1){
+      // caught by the cat
+      cat.lureFood = null;
+      cat.food = f; f.frozen = true; f.lure = false;
       cat.state = 'holding'; cat.hold = catHold();
       sndCat();
     }
+    return;
   }
-  cat.reach += (targetReach - cat.reach) * Math.min(1, 0.22*dt);
-  cat.tipX  += (tx - cat.tipX) * Math.min(1, 0.3*dt);
-  cat.tipY  += (ty - cat.tipY) * Math.min(1, 0.3*dt);
+
+  // 3) Idle: count down, then pick a fish to lure in
+  if(cat.cooldown > 0){ cat.cooldown -= dt; }
+  cat.reach += (0 - cat.reach) * Math.min(1, 0.2*dt);
+  cat.tipX += (CAT_ANCHOR.x - cat.tipX) * Math.min(1, 0.2*dt);
+  cat.tipY += ((CAT_ANCHOR.y + 24) - cat.tipY) * Math.min(1, 0.2*dt);
+
+  if(cat.cooldown <= 0){
+    // choose a fish with enough flight left to redirect (and not mid-miss)
+    let pick = null, bestT = 1;
+    for(const f of foods){
+      if(f.dead || f.frozen || f.lure || f.missState !== 'none') continue;
+      if(f.t > 0.6) continue;
+      if(f.t < bestT){ bestT = f.t; pick = f; }
+    }
+    if(pick){
+      const cur = arcPoint(pick);
+      const m = catMouth();
+      pick.lure = true;
+      pick.startX = cur.x; pick.startY = cur.y;
+      pick.endX = m.x; pick.endY = m.y;
+      pick.cpx = (cur.x + m.x) / 2;
+      pick.cpy = Math.min(cur.y, m.y) - 80;     // arc up toward the cat so the approach is visible
+      pick.t = 0;
+      pick.speed = 1 / catApproach();
+      cat.lureFood = pick;
+      cat.state = 'luring';
+    }
+  }
 }
 
 // ---- Miss: the food drops, the mouse darts in, grabs it and scurries off,
