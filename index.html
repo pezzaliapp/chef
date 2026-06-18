@@ -264,6 +264,13 @@ let gotLife200 = false, gotLife500 = false;
 
 let blink = 0;                   // for flashing overlays
 
+// Environment flips between kitchen and garden every 200 points
+// (a touch borrowed from the Game & Watch Gallery remakes).
+let environment = 0;             // 0 = kitchen, 1 = garden
+let envFlash = 0;                // transition flash timer
+
+function currentEnv(){ return Math.floor(score/200) % 2; }
+
 const FOOD_KINDS = ['fish','sausage','drumstick'];
 
 function loadBest(){
@@ -321,10 +328,11 @@ function startGame(){
   state = STATE.PLAY;
   score = 0; misses = 0;
   chefSide = 'LEFT'; panPos = 'LOW'; chefX = ZONE.LEFT;
-  cat.state = 'idle'; cat.timer = 260; cat.hold = 0; cat.food = null;
+  cat.state = 'idle'; cat.timer = catParams().idleMax; cat.hold = 0; cat.food = null;
   mouse.active = false; mouse.phase = 'idle';
   stealPause = 0; pendingRespawn = false;
   gotLife200 = false; gotLife500 = false;
+  environment = 0; envFlash = 0;
   spawnInitialFoods();
   sndStart();
 }
@@ -341,6 +349,7 @@ function gameOver(){
 // ---------------------------------------------------------------------------
 function update(dt){
   if(chefFlip > 0) chefFlip -= dt;
+  if(envFlash > 0) envFlash -= dt;
 
   // ease the chef toward its target station (kitchen crosses quickly)
   const targetX = zoneX(chefSide);
@@ -392,7 +401,26 @@ function addScore(){
   score++;
   if(score >= 200 && !gotLife200){ gotLife200 = true; misses = 0; sndLife(); }
   if(score >= 500 && !gotLife500){ gotLife500 = true; misses = 0; sndLife(); }
+  // every 200 points the scene flips between kitchen and garden
+  const env = currentEnv();
+  if(env !== environment){
+    environment = env;
+    envFlash = 26;
+    beep(990,0.06); setTimeout(()=>beep(1320,0.09),70);
+  }
 }
+
+// Cat difficulty scales with mode and score: in Game B and at higher scores
+// it strikes more often and clings to the food longer.
+function catParams(){
+  const hard = mode === 'B';
+  const t = Math.min(score, 400) / 400;       // 0 -> 1 difficulty ramp
+  const idleMax = (hard ? 300 : 470) - t * (hard ? 170 : 190);
+  const idleMin = (hard ? 150 : 250) - t * (hard ? 80 : 100);
+  const holdBase = (hard ? 120 : 100) + t * (hard ? 90 : 55);
+  return { idleMin, idleMax, holdBase };
+}
+function nextCatGap(){ const p = catParams(); return p.idleMin + Math.random()*(p.idleMax - p.idleMin); }
 
 // ---- Cat behaviour: spears a food and holds it, then drops it ----
 function updateCat(dt){
@@ -410,7 +438,7 @@ function updateCat(dt){
         target.frozen = true;
         cat.food = target;
         cat.state = 'holding';
-        cat.hold = 110 + Math.random()*90;   // hold ~2-3s
+        cat.hold = catParams().holdBase + Math.random()*40;
         sndCat();
       } else {
         cat.timer = 60; // nothing to grab yet, retry soon
@@ -423,7 +451,7 @@ function updateCat(dt){
       const f = cat.food;
       cat.food = null;
       cat.state = 'idle';
-      cat.timer = 360 + Math.random()*420; // next mischief later
+      cat.timer = nextCatGap(); // next mischief; sooner in hard mode / high scores
       if(f && !f.dead){
         f.frozen = false;
         const nh = Math.random() < 0.5 ? 'HIGH' : 'LOW';
@@ -547,10 +575,12 @@ function roundRect(x,y,w,h,r){
 }
 
 function drawScenery(){
-  ctx.fillStyle = INK;
-  ctx.strokeStyle = INK;
+  if(environment === 0) drawKitchen();
+  else drawGarden();
+}
 
-  // floor line + tiles
+function drawFloor(){
+  ctx.fillStyle = INK; ctx.strokeStyle = INK;
   ctx.lineWidth = 3;
   ctx.beginPath(); ctx.moveTo(20,FLOOR_Y); ctx.lineTo(W-20,FLOOR_Y); ctx.stroke();
   ctx.lineWidth = 2;
@@ -559,6 +589,11 @@ function drawScenery(){
     ctx.beginPath(); ctx.moveTo(x,FLOOR_Y+4); ctx.lineTo(x-10,H-22); ctx.stroke();
   }
   ctx.beginPath(); ctx.moveTo(30,H-22); ctx.lineTo(W-30,H-22); ctx.stroke();
+}
+
+function drawKitchen(){
+  ctx.fillStyle = INK; ctx.strokeStyle = INK;
+  drawFloor();
 
   // LEFT: shelf with basket + the cat perched above it
   ctx.fillRect(40,FLOOR_Y-168,120,6);
@@ -582,6 +617,48 @@ function drawScenery(){
   }
   drawBricks(W-128,FLOOR_Y-58,84,56);
   drawTeapot(W-104,FLOOR_Y-92);
+}
+
+function drawGarden(){
+  ctx.fillStyle = INK; ctx.strokeStyle = INK;
+  drawFloor();
+
+  // sun, top centre
+  ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(W*0.5, 70, 16, 0, Math.PI*2); ctx.stroke();
+  for(let i=0;i<8;i++){ const a=i*Math.PI/4; ctx.beginPath(); ctx.moveTo(W*0.5+Math.cos(a)*20, 70+Math.sin(a)*20); ctx.lineTo(W*0.5+Math.cos(a)*27, 70+Math.sin(a)*27); ctx.stroke(); }
+
+  // LEFT: tree whose branch becomes the cat's perch (keeps the cat position valid)
+  ctx.lineWidth=8;
+  ctx.beginPath(); ctx.moveTo(70, FLOOR_Y); ctx.lineTo(70, FLOOR_Y-150); ctx.stroke();
+  ctx.lineWidth=5;
+  ctx.beginPath(); ctx.moveTo(70, FLOOR_Y-150); ctx.lineTo(108, FLOOR_Y-188); ctx.stroke(); // perch branch
+  ctx.beginPath(); ctx.moveTo(70, FLOOR_Y-120); ctx.lineTo(40, FLOOR_Y-150); ctx.stroke();
+  // foliage
+  ctx.lineWidth=3;
+  for(const [cxL,cyL,rL] of [[64,FLOOR_Y-196,26],[36,FLOOR_Y-170,18],[96,FLOOR_Y-176,16]]){
+    ctx.beginPath(); ctx.arc(cxL,cyL,rL,0,Math.PI*2); ctx.stroke();
+  }
+  // a tuft of grass at the base
+  for(let i=0;i<4;i++){ const gx=44+i*10; ctx.beginPath(); ctx.moveTo(gx,FLOOR_Y); ctx.lineTo(gx-3,FLOOR_Y-12); ctx.stroke(); }
+
+  // RIGHT: castle turret (the princess-garden nod from the Gallery remakes)
+  ctx.lineWidth=3;
+  strokeRect(W-118, FLOOR_Y-150, 72, 150);
+  // crenellations
+  for(let i=0;i<4;i++){ const bx=W-118+i*18; ctx.strokeRect(bx, FLOOR_Y-164, 12, 14); }
+  // window + door
+  ctx.beginPath(); ctx.arc(W-82, FLOOR_Y-110, 9, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); roundRect(W-92, FLOOR_Y-46, 28, 46, 12); ctx.stroke();
+  // little flag
+  ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(W-82, FLOOR_Y-164); ctx.lineTo(W-82, FLOOR_Y-184); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(W-82, FLOOR_Y-184); ctx.lineTo(W-66, FLOOR_Y-179); ctx.lineTo(W-82, FLOOR_Y-174); ctx.closePath(); ctx.fill();
+
+  // a few flowers along the ground
+  for(const fx of [W*0.30, W*0.44, W*0.60]){
+    ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(fx, FLOOR_Y); ctx.lineTo(fx, FLOOR_Y-20); ctx.stroke();
+    for(let p=0;p<5;p++){ const a=p*2*Math.PI/5; ctx.beginPath(); ctx.arc(fx+Math.cos(a)*5, FLOOR_Y-25+Math.sin(a)*5, 3, 0, Math.PI*2); ctx.stroke(); }
+  }
 }
 function strokeRect(x,y,w,h){ ctx.strokeRect(x,y,w,h); }
 function drawBricks(x,y,w,h){
@@ -810,6 +887,15 @@ function render(){
   drawHUD();
   if(state===STATE.PAUSE) drawPause();
   if(state===STATE.OVER) drawOver();
+  // brief flash + banner when the scene flips
+  if(envFlash > 0){
+    ctx.fillStyle = 'rgba(22,20,15,'+(0.32*envFlash/26)+')';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle = INK; ctx.textAlign='center';
+    ctx.font='bold 30px Helvetica, Arial, sans-serif';
+    ctx.fillText(environment === 1 ? 'GIARDINO' : 'CUCINA', W/2, H*0.5);
+    ctx.textAlign='left';
+  }
 }
 
 // ---------------------------------------------------------------------------
