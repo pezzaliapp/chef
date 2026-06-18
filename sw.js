@@ -1,5 +1,5 @@
 // Chef — Game & Watch PWA service worker
-const CACHE = 'chef-gw-v1';
+const CACHE = 'chef-gw-v2';
 const ASSETS = [
   './',
   './index.html',
