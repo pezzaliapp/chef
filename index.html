@@ -249,15 +249,17 @@ let chefFlip = 0;                // flip-pose animation timer
 // Foods juggled in the air
 let foods = [];
 
-// Cat saboteur (sits on the upper-left shelf)
-const cat = { state:'idle', timer:240, hold:0, food:null };
+// Cat that snatches food when it flies near him on the left shelf.
+const CAT_ANCHOR = { x: 92, y: FLOOR_Y - 200 };   // where the cat's shoulder sits
+const CAT_REACH = 150;    // distance at which he can grab a passing food
+const CAT_LOOK  = 240;    // distance at which he starts reaching out
+const cat = { state:'idle', cooldown:150, hold:0, food:null,
+              reach:0, tipX:CAT_ANCHOR.x, tipY:CAT_ANCHOR.y };
 
-// Mouse thief (steals food that hits the floor)
-const mouse = { active:false, phase:'idle', x:0, y:0, foodKind:null, timer:0 };
-
-// Miss freeze (the whole kitchen pauses while the mouse steals)
-let stealPause = 0;
-let pendingRespawn = false;
+// Catch window: a food can be caught any time its arc is between these
+// fractions, giving the player a fair margin instead of a single frame.
+const CATCH_OPEN = 0.88;
+const CATCH_CLOSE = 1.12;
 
 // Score milestones that refund all misses (faithful to the original: 200 & 500)
 let gotLife200 = false, gotLife500 = false;
@@ -280,35 +282,58 @@ function saveBest(){
   try{ localStorage.setItem('chef_best', String(best)); }catch(e){}
 }
 
-function targetCount(){ return mode === 'A' ? 3 : 4; }
+function targetCount(){ return mode === 'A' ? 2 : 3; }
 
-function foodSpeed(){
-  const base = mode === 'A' ? 0.0085 : 0.0110;
-  const ramp = Math.min(score, 240) * (mode === 'A' ? 0.000045 : 0.000060);
-  return base + ramp;
+// Difficulty knobs. Foods are scheduled to ARRIVE one at a time, spaced apart,
+// so it is always physically possible to get into position. This is what makes
+// the game fair instead of an impossible juggle of simultaneous demands.
+function flightFrames(){
+  const hard = mode === 'B';
+  const t = Math.min(score, 400) / 400;
+  return (hard ? 150 : 175) - t * (hard ? 42 : 52);   // arc duration, snappier as you progress
+}
+function gapFrames(){
+  const hard = mode === 'B';
+  const t = Math.min(score, 400) / 400;
+  return (hard ? 54 : 66) - t * (hard ? 12 : 16);      // spacing between arrivals (stays > catch window)
+}
+// virtual clock + the time of the most recently scheduled arrival
+let gameClock = 0, nextArrival = 0;
+function scheduleArrival(){
+  let arrival = gameClock + flightFrames();
+  const minArrival = nextArrival + gapFrames();
+  if(arrival < minArrival) arrival = minArrival;
+  nextArrival = arrival;
+  return Math.max(40, arrival - gameClock);            // duration in frames
 }
 
 // Build a fresh parabolic toss for a food: from (sx,sy) up to an apex and back
-// down to the catch point of (side, height).
+// down to the catch point of (side, height). Speed is derived from the schedule.
 function tossFood(f, sx, sy, side, height){
   f.side = side; f.height = height;
   f.startX = sx; f.startY = sy;
   f.endX = zoneX(side); f.endY = heightY(height);
   f.apexY = Math.min(f.startY, f.endY) - 92; // lift the arc clearly above both ends
+  f.cpx = (f.startX + f.endX) / 2;           // control point = normal apex
+  f.cpy = f.apexY;
   f.t = 0;
-  f.speed = foodSpeed();
-  f.falling = false;
+  f.speed = 1 / scheduleArrival();
+  f.missState = 'none';   // 'none' | 'fall' | 'mouse'
   f.frozen = false;
+  f.lure = false;
   f.dead = false;
-  f.scored = false;
 }
 
-function newFood(kind, side, height, startT){
-  const f = { kind, spin:0, fvy:0 };
-  // initial toss comes up from the centre of the kitchen
-  tossFood(f, W*0.5, FLOOR_Y - 36, side, height);
-  f.t = startT || 0;
+function newFood(kind, side, height){
+  const f = { kind, spin:0, fvy:0, missState:'none', missTimer:0, fx:0, fy:0 };
+  tossFromChef(f, side, height);   // appears at the chef's pan, then arcs
   return f;
+}
+
+// A food enters play flipped up from the chef's pan (never out of the floor).
+function tossFromChef(f, side, height){
+  const py = (panPos === 'HIGH') ? PAN_HIGH_Y : PAN_LOW_Y;
+  tossFood(f, chefX, py, side, height);
 }
 
 function spawnInitialFoods(){
@@ -318,8 +343,7 @@ function spawnInitialFoods(){
     const kind = FOOD_KINDS[i % FOOD_KINDS.length];
     const side = SIDES[i % 2];
     const height = HEIGHTS[(i>>1) % 2];
-    // stagger the arcs so arrivals don't all coincide
-    foods.push(newFood(kind, side, height, (i / n) * 0.85));
+    foods.push(newFood(kind, side, height));
   }
 }
 
@@ -328,9 +352,10 @@ function startGame(){
   state = STATE.PLAY;
   score = 0; misses = 0;
   chefSide = 'LEFT'; panPos = 'LOW'; chefX = ZONE.LEFT;
-  cat.state = 'idle'; cat.timer = catParams().idleMax; cat.hold = 0; cat.food = null;
-  mouse.active = false; mouse.phase = 'idle';
-  stealPause = 0; pendingRespawn = false;
+  gameClock = 0; nextArrival = 0;
+  cat.state = 'idle'; cat.cooldown = 150; cat.hold = 0; cat.food = null; cat.reach = 0;
+  cat.lureFood = null;
+  cat.tipX = CAT_ANCHOR.x; cat.tipY = CAT_ANCHOR.y;
   gotLife200 = false; gotLife500 = false;
   environment = 0; envFlash = 0;
   spawnInitialFoods();
@@ -360,38 +385,30 @@ function update(dt){
     return;
   }
 
-  // ---- mouse steal sequence: the whole kitchen freezes while it happens ----
-  if(stealPause > 0){
-    updateSteal(dt);
-    stealPause -= dt;
-    if(stealPause <= 0){
-      finishSteal();
-    }
-    return;
-  }
-
+  gameClock += dt;
   updateCat(dt);
 
   for(const f of foods){
-    if(f.dead || f.frozen) continue;
+    if(f.dead || f.frozen) continue;          // cat-held food is handled separately
+    if(f.missState !== 'none'){ updateMiss(f, dt); continue; }
+
     f.spin += 0.12 * dt;
     f.t += f.speed * dt;
-    if(f.t >= 1){
-      // food has arrived at its catch point
-      const caught = (chefSide === f.side && panPos === f.height);
-      if(caught){
-        addScore();
-        chefFlip = 12;
-        sndCatch(); sndFlip();
-        // flip it back up toward a new (often different) station, forcing movement
-        const ns = Math.random() < 0.5 ? f.side : (f.side === 'LEFT' ? 'RIGHT' : 'LEFT');
-        const nh = Math.random() < 0.5 ? 'HIGH' : 'LOW';
-        tossFood(f, f.endX, f.endY, ns, nh);
-      } else {
-        // missed — drop to the floor, the mouse will steal it
-        beginMiss(f);
-        return; // stealPause now active; stop processing this frame
-      }
+
+    // catchable across a window, not just a single frame
+    if(f.t >= CATCH_OPEN && chefSide === f.side && panPos === f.height){
+      addScore();
+      chefFlip = 12;
+      sndCatch(); sndFlip();
+      // flip it back up; sometimes change side/height to keep you moving,
+      // but often keep it so the action stays readable
+      let ns = Math.random() < 0.42 ? (f.side === 'LEFT' ? 'RIGHT' : 'LEFT') : f.side;
+      let nh = Math.random() < 0.42 ? (f.height === 'HIGH' ? 'LOW' : 'HIGH') : f.height;
+      // if the cat is ready to pounce, tempt him by lobbing one up his way
+      if(cat.state === 'idle' && cat.cooldown <= 0 && Math.random() < 0.6){ ns = 'LEFT'; nh = 'HIGH'; }
+      tossFood(f, f.endX, f.endY, ns, nh);
+    } else if(f.t > CATCH_CLOSE){
+      beginMiss(f);
     }
   }
 }
@@ -410,120 +427,108 @@ function addScore(){
   }
 }
 
-// Cat difficulty scales with mode and score: in Game B and at higher scores
-// it strikes more often and clings to the food longer.
-function catParams(){
+// Cooldown / hold tuning for the cat.
+function catCooldown(){
   const hard = mode === 'B';
-  const t = Math.min(score, 400) / 400;       // 0 -> 1 difficulty ramp
-  const idleMax = (hard ? 300 : 470) - t * (hard ? 170 : 190);
-  const idleMin = (hard ? 150 : 250) - t * (hard ? 80 : 100);
-  const holdBase = (hard ? 120 : 100) + t * (hard ? 90 : 55);
-  return { idleMin, idleMax, holdBase };
+  const t = Math.min(score, 500) / 500;
+  return (hard ? 220 : 280) - t * (hard ? 70 : 100);   // ~3.7-4.7s, a bit quicker later
 }
-function nextCatGap(){ const p = catParams(); return p.idleMin + Math.random()*(p.idleMax - p.idleMin); }
+function catHold(){
+  const t = Math.min(score, 500) / 500;
+  return 64 + Math.random()*36 + t*30;                  // ~1.1-1.7s
+}
 
-// ---- Cat behaviour: spears a food and holds it, then drops it ----
+// ---- Cat: watches the left, reaches out, and snatches a fish that flies near ----
 function updateCat(dt){
-  if(cat.state === 'idle'){
-    cat.timer -= dt;
-    if(cat.timer <= 0){
-      // grab the left-most food currently in the air
-      let target = null, bestX = Infinity;
-      for(const f of foods){
-        if(f.dead || f.falling || f.frozen) continue;
-        const p = arcPoint(f);
-        if(p.x < bestX){ bestX = p.x; target = f; }
-      }
-      if(target){
-        target.frozen = true;
-        cat.food = target;
-        cat.state = 'holding';
-        cat.hold = catParams().holdBase + Math.random()*40;
-        sndCat();
-      } else {
-        cat.timer = 60; // nothing to grab yet, retry soon
-      }
-    }
-  } else if(cat.state === 'holding'){
+  if(cat.state === 'holding'){
     cat.hold -= dt;
+    cat.reach = 1;
+    const hx = CAT_ANCHOR.x + 8, hy = CAT_ANCHOR.y + 36;
+    cat.tipX += (hx - cat.tipX) * Math.min(1, 0.3*dt);
+    cat.tipY += (hy - cat.tipY) * Math.min(1, 0.3*dt);
     if(cat.hold <= 0){
-      // release: let the food fall from the cat's shelf onto the LEFT station
-      const f = cat.food;
-      cat.food = null;
-      cat.state = 'idle';
-      cat.timer = nextCatGap(); // next mischief; sooner in hard mode / high scores
+      const f = cat.food; cat.food = null;
+      cat.state = 'idle'; cat.cooldown = catCooldown(); cat.reach = 0;
       if(f && !f.dead){
         f.frozen = false;
-        const nh = Math.random() < 0.5 ? 'HIGH' : 'LOW';
-        tossFood(f, W*0.13, FLOOR_Y - 196, 'LEFT', nh);
-        f.t = 0.42; // already partway down — little time to react, as in the original
+        // he flings it back into play from his paw — a full, fair arc
+        const side = SIDES[(Math.random()*2)|0];
+        const height = HEIGHTS[(Math.random()*2)|0];
+        tossFood(f, cat.tipX, cat.tipY, side, height);
       }
     }
+    return;
   }
+
+  // idle: count down, then watch for an approaching fish
+  if(cat.cooldown > 0) cat.cooldown -= dt;
+
+  let near = null, nd = Infinity, np = null;
+  for(const f of foods){
+    if(f.dead || f.frozen || f.missState !== 'none') continue;
+    if(f.t < 0.25 || f.t > 0.92) continue;          // mid-flight only (a visible approach)
+    const p = arcPoint(f);
+    const d = Math.hypot(p.x - CAT_ANCHOR.x, p.y - CAT_ANCHOR.y);
+    if(d < nd){ nd = d; near = f; np = p; }
+  }
+
+  let targetReach = 0, tx = CAT_ANCHOR.x, ty = CAT_ANCHOR.y + 26;
+  if(near && nd < CAT_LOOK && cat.cooldown <= 0){
+    targetReach = Math.min(1, (CAT_LOOK - nd) / CAT_LOOK + 0.35);
+    tx = np.x; ty = np.y;                            // reach toward the fish
+    if(nd < CAT_REACH){
+      near.frozen = true; cat.food = near;
+      cat.state = 'holding'; cat.hold = catHold();
+      sndCat();
+    }
+  }
+  cat.reach += (targetReach - cat.reach) * Math.min(1, 0.22*dt);
+  cat.tipX  += (tx - cat.tipX) * Math.min(1, 0.3*dt);
+  cat.tipY  += (ty - cat.tipY) * Math.min(1, 0.3*dt);
 }
 
-// ---- Miss / mouse steal ----
+// ---- Miss: the food drops, the mouse darts in, grabs it and scurries off,
+//      then it returns to play. All without freezing the rest of the game. ----
 function beginMiss(f){
   misses++;
   sndMiss();
-  f.falling = true;
-  f.fx = f.endX;
-  f.fy = f.endY;
-  f.fvy = 2;
-  // mouse runs in from the nearest corner
-  const fromLeft = f.endX < W/2;
-  mouse.active = true;
-  mouse.phase = 'run';
-  mouse.dir = fromLeft ? 1 : -1;
-  mouse.x = fromLeft ? 16 : W - 16;
-  mouse.y = FLOOR_Y - 6;
-  mouse.foodKind = f.kind;
-  mouse.targetX = f.endX;
-  mouse.carry = false;
-  mouse.food = f;
-  stealPause = 9999; // held until finishSteal decides we're done
+  f.missState = 'fall';
+  f.fx = f.endX; f.fy = f.endY; f.fvy = 2;
+  if(misses >= 3) gameOver();
 }
 
-function updateSteal(dt){
-  const f = mouse.food;
-  if(f && f.falling){
+function updateMiss(f, dt){
+  if(f.missState === 'fall'){
     f.fvy += 0.7 * dt;
-    f.fy += f.fvy * dt;
-    f.spin += 0.25 * dt;
-    if(f.fy >= FLOOR_Y - 8){ f.fy = FLOOR_Y - 8; f.falling = false; }
-  }
-  if(mouse.phase === 'run'){
-    mouse.x += mouse.dir * 4.5 * dt;
-    if((mouse.dir > 0 && mouse.x >= mouse.targetX) || (mouse.dir < 0 && mouse.x <= mouse.targetX)){
-      mouse.x = mouse.targetX;
-      mouse.phase = 'carry';
-      mouse.carry = true;
-      mouse.timer = 14;
+    f.fy  += f.fvy * dt;
+    f.spin += 0.22 * dt;
+    if(f.fy >= FLOOR_Y - 8){
+      f.fy = FLOOR_Y - 8;
+      f.missState = 'mouse';
+      f.mPhase = 'in';
+      f.mDir = f.fx < W/2 ? 1 : -1;                  // run in from the nearer edge
+      f.mX = f.mDir > 0 ? -24 : W + 24;
+      f.mTimer = 0;
     }
-  } else if(mouse.phase === 'carry'){
-    mouse.timer -= dt;
-    if(mouse.timer <= 0){
-      // scurry back off-screen carrying the food
-      mouse.x -= mouse.dir * 5.5 * dt;
-      if(f) { f.fx = mouse.x; f.fy = mouse.y - 8; }
-      if(mouse.x < -30 || mouse.x > W + 30){
-        stealPause = 1; // trigger finishSteal next
+  } else if(f.missState === 'mouse'){
+    if(f.mPhase === 'in'){
+      f.mX += f.mDir * 5.2 * dt;
+      if((f.mDir > 0 && f.mX >= f.fx) || (f.mDir < 0 && f.mX <= f.fx)){
+        f.mX = f.fx; f.mPhase = 'grab'; f.mTimer = 12;
+      }
+    } else if(f.mPhase === 'grab'){
+      f.mTimer -= dt;
+      if(f.mTimer <= 0){ f.mPhase = 'out'; }
+    } else { // 'out' — carry the food back off the way it came
+      f.mX -= f.mDir * 6.2 * dt;
+      f.fx = f.mX; f.fy = FLOOR_Y - 14;
+      if(f.mX < -34 || f.mX > W + 34){
+        const side = SIDES[(Math.random()*2)|0];
+        const height = HEIGHTS[(Math.random()*2)|0];
+        tossFromChef(f, side, height);               // back into play from the pan
       }
     }
   }
-}
-
-function finishSteal(){
-  mouse.active = false; mouse.phase = 'idle'; mouse.carry = false;
-  const f = mouse.food; mouse.food = null;
-  if(misses >= 3){ gameOver(); return; }
-  // restore the stolen food back into play, as the original resumes where you left off
-  if(f){
-    const side = SIDES[(Math.random()*2)|0];
-    const height = HEIGHTS[(Math.random()*2)|0];
-    tossFood(f, W*0.5, FLOOR_Y - 36, side, height);
-  }
-  stealPause = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -683,8 +688,8 @@ function drawTeapot(x,y){
 
 // ---- Cat on the left shelf ----
 function drawCat(){
-  const x = W*0.115, y = FLOOR_Y - 214;     // perched above the basket
-  const holding = cat.state === 'holding';
+  const x = CAT_ANCHOR.x, y = CAT_ANCHOR.y - 4;   // body roughly at the anchor
+  const reaching = cat.reach > 0.05 || cat.state === 'holding';
   ctx.fillStyle = INK; ctx.strokeStyle = INK;
   // body
   ctx.beginPath(); ctx.ellipse(x, y+10, 18, 11, 0, 0, Math.PI*2); ctx.fill();
@@ -693,34 +698,35 @@ function drawCat(){
   // ears
   ctx.beginPath(); ctx.moveTo(x-20,y-6); ctx.lineTo(x-23,y-16); ctx.lineTo(x-14,y-9); ctx.closePath(); ctx.fill();
   ctx.beginPath(); ctx.moveTo(x-10,y-8); ctx.lineTo(x-7,y-17); ctx.lineTo(x-3,y-8); ctx.closePath(); ctx.fill();
-  // tail (twitches a touch when it is up to mischief)
+  // tail (twitches when reaching)
   ctx.lineWidth=4;
   ctx.beginPath(); ctx.moveTo(x+16,y+8);
-  ctx.quadraticCurveTo(x+34, y+(holding? -6 : 4), x+28, y-12);
+  ctx.quadraticCurveTo(x+34, y+(reaching? -8 : 4), x+28, y-12);
   ctx.stroke();
-  // eye (negative space)
+  // eye
   ctx.fillStyle='#9ba596'; ctx.beginPath(); ctx.arc(x-16, y, 2, 0, 7); ctx.fill(); ctx.fillStyle=INK;
-  // fork: extended down toward the held food when grabbing
-  if(holding){
-    const fx = x - 22, fyTop = y + 12;
-    ctx.lineWidth=3;
-    ctx.beginPath(); ctx.moveTo(fx, fyTop); ctx.lineTo(fx, fyTop+40); ctx.stroke();
-    for(let i=-1;i<=1;i++){ ctx.beginPath(); ctx.moveTo(fx+i*4, fyTop+40); ctx.lineTo(fx+i*4, fyTop+50); ctx.stroke(); }
-    // the speared food sits at the fork tip
-    if(cat.food){ drawFoodSprite(cat.food.kind, fx, fyTop+54, cat.food.spin); }
+  // reaching arm + paw stretching toward the fish (or holding it)
+  if(reaching){
+    ctx.lineWidth=5; ctx.lineCap='round';
+    ctx.beginPath(); ctx.moveTo(x-12, y+4); ctx.lineTo(cat.tipX, cat.tipY); ctx.stroke();
+    ctx.lineCap='butt';
+    ctx.beginPath(); ctx.arc(cat.tipX, cat.tipY, 5, 0, Math.PI*2); ctx.fill();   // paw
+    if(cat.state === 'holding' && cat.food){
+      drawFoodSprite(cat.food.kind, cat.tipX, cat.tipY + 12, cat.food.spin);
+    }
   }
 }
 
 // ---- Mouse thief ----
-function drawMouse(){
-  const x = mouse.x, y = mouse.y;
+function drawMouseAt(x, y, dir, carrying, kind){
   ctx.fillStyle=INK; ctx.strokeStyle=INK;
-  const fc = mouse.dir; // facing
-  ctx.beginPath(); ctx.ellipse(x,y-5,12,7,0,0,Math.PI*2); ctx.fill();
-  ctx.beginPath(); ctx.arc(x-10*fc,y-8,5,0,Math.PI*2); ctx.fill();
-  ctx.beginPath(); ctx.arc(x-13*fc,y-12,3,0,Math.PI*2); ctx.fill();
-  ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(x+11*fc,y-3); ctx.quadraticCurveTo(x+26*fc,y-2,x+24*fc,y-12); ctx.stroke();
-  if(mouse.carry && mouse.foodKind){ drawFoodSprite(mouse.foodKind, x-14*fc, y-12, 0); }
+  const fc = dir; // facing direction of travel
+  ctx.beginPath(); ctx.ellipse(x,y-5,12,7,0,0,Math.PI*2); ctx.fill();        // body
+  ctx.beginPath(); ctx.arc(x+10*fc,y-8,5,0,Math.PI*2); ctx.fill();           // head (front)
+  ctx.beginPath(); ctx.arc(x+13*fc,y-12,3,0,Math.PI*2); ctx.fill();          // ear
+  ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(x-11*fc,y-3);                 // tail (rear)
+  ctx.quadraticCurveTo(x-26*fc,y-2,x-24*fc,y-12); ctx.stroke();
+  if(carrying && kind){ drawFoodSprite(kind, x, y-12, 0); }                  // food on its back
 }
 
 // ---- Chef ----
@@ -797,10 +803,9 @@ function drawFoodSprite(kind, x, y, spin){
 
 // quadratic position along the current toss
 function arcPoint(f){
-  const t = f.t;
-  const cx = (f.startX + f.endX)/2;
-  const cy = f.apexY;
-  const mt = 1-t;
+  const t = f.t, mt = 1 - t;
+  const cx = (f.cpx !== undefined) ? f.cpx : (f.startX + f.endX)/2;
+  const cy = (f.cpy !== undefined) ? f.cpy : f.apexY;
   const x = mt*mt*f.startX + 2*mt*t*cx + t*t*f.endX;
   const y = mt*mt*f.startY + 2*mt*t*cy + t*t*f.endY;
   return {x,y};
@@ -808,13 +813,17 @@ function arcPoint(f){
 
 function drawFoods(){
   for(const f of foods){
-    if(f.dead) continue;
-    if(f.frozen) continue;          // drawn at the cat's fork instead
-    let x,y;
-    if(f.falling || (mouse.food===f && mouse.active)){ x=f.fx; y=f.fy; }
-    else { const p=arcPoint(f); x=p.x; y=p.y; }
-    if(mouse.carry && mouse.food===f) continue; // carried sprite drawn with the mouse
-    drawFoodSprite(f.kind, x, y, f.spin);
+    if(f.dead || f.frozen) continue;     // cat-held food is drawn at the paw
+    if(f.missState === 'none'){
+      const p = arcPoint(f);
+      drawFoodSprite(f.kind, p.x, p.y, f.spin);
+    } else if(f.missState === 'fall'){
+      drawFoodSprite(f.kind, f.fx, f.fy, f.spin);
+    } else { // 'mouse'
+      const carrying = (f.mPhase === 'grab' || f.mPhase === 'out');
+      if(!carrying){ drawFoodSprite(f.kind, f.fx, FLOOR_Y - 8, f.spin); }
+      drawMouseAt(f.mX, FLOOR_Y - 6, f.mDir, carrying, f.kind);
+    }
   }
 }
 
@@ -882,7 +891,6 @@ function render(){
   drawCat();
   if(state===STATE.TITLE){ drawChef(); drawHUD(); drawTitle(); return; }
   drawFoods();
-  if(mouse.active) drawMouse();
   drawChef();
   drawHUD();
   if(state===STATE.PAUSE) drawPause();
